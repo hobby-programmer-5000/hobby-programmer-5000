@@ -2,7 +2,8 @@
 
 It writes assets/panel-light.svg and assets/panel-dark.svg and rewrites the one marked
 block in README.md (the image tag and its alt text). Nothing in the sheet is typed by
-hand: the name, bio, location, numbers, curve, dots, repo names and languages all come from the API.
+hand: the name, bio, location, numbers, curve, dots, repo names, languages and pinned repos all come from
+the API. Pin or unpin a repo on the profile and the next run follows.
 
 Usage:
     GITHUB_TOKEN=<token> python build.py <login>
@@ -25,8 +26,9 @@ API = "https://api.github.com/graphql"
 UTC = dt.timezone.utc
 KST = dt.timezone(dt.timedelta(hours=9))
 MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
-LATEST = 5                                     # rows under "latest uploads"
-LANGS = 6                                      # rows under "languages": every language, or the top five and "other"
+LATEST = 5                                     # rows under "latest uploads"; one more when six repos are pinned
+LANGS = 6                                      # language rows without pins; with pins the block is one column of LATEST
+PINS = 6                                       # GitHub allows six pinned items
 FRESH, RECENT = dt.timedelta(days=2), dt.timedelta(days=7)
 
 MONO = 'ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace'
@@ -51,6 +53,9 @@ QUERY = """query($login:String!, $after:String){
       totalContributions
       weeks{ contributionDays{ date contributionCount } }
     } }
+    pinnedItems(first:6, types:REPOSITORY){
+      nodes{ ... on Repository{ name owner{ login } primaryLanguage{ name } } }
+    }
     repositories(first:100, after:$after, ownerAffiliations:OWNER, isFork:false, privacy:PUBLIC,
                  orderBy:{field:PUSHED_AT, direction:DESC}){
       pageInfo{ hasNextPage endCursor }
@@ -100,6 +105,9 @@ def summarize(user, repos, now):
         raise SystemExit("the contribution calendar came back empty; nothing written")
     repos = [r for r in repos if r["name"].lower() != user["login"].lower()]  # the profile repo is not an upload
     first = days[0][0]
+    pins = [r for r in user["pinnedItems"]["nodes"] if r][:PINS]
+    mine = {r["name"].lower() for r in pins if r["owner"]["login"].lower() == user["login"].lower()}
+    week = now - RECENT
     return {
         "login": user["login"],
         "bio": (user["bio"] or "").strip().lstrip("-•* ").strip(),
@@ -112,25 +120,32 @@ def summarize(user, repos, now):
         "contributions": calendar["totalContributions"],
         "active": sum(1 for _, n in days if n),
         "days": days,
-        # (day created, tier): 2 pushed in the last two days, 1 in the last week, 0 older
+        # (day created, tier): 2 pinned on the profile, 1 pushed in the last week, 0 older
         "dots": sorted((when(r["createdAt"]).date(),
-                        (now - when(r["pushedAt"]) <= FRESH) + (now - when(r["pushedAt"]) <= RECENT))
+                        2 if r["name"].lower() in mine else int(when(r["pushedAt"]) >= week))
                        for r in repos if when(r["createdAt"]).date() >= first),
-        "latest": [(r["name"], when(r["pushedAt"]).astimezone(KST).date()) for r in repos[:LATEST]],
+        "latest": [(r["name"], when(r["pushedAt"]).astimezone(KST).date()) for r in repos[:PINS]],
         "languages": languages(repos),
+        # (name as shown, primary language): the owner's own pins by name, anyone else's as owner/name
+        "pinned": [(r["name"] if r["name"].lower() in mine else f'{r["owner"]["login"]}/{r["name"]}',
+                    (r.get("primaryLanguage") or {}).get("name", "")) for r in pins],
     }
 
 
 def languages(repos):
-    """Repos counted by the primary language GitHub detects, largest first. Past LANGS, the tail becomes 'other'."""
+    """Repos counted by the primary language GitHub detects, largest first."""
     counts = {}
     for r in repos:
         if r.get("primaryLanguage"):
             counts[r["primaryLanguage"]["name"]] = counts.get(r["primaryLanguage"]["name"], 0) + 1
-    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))
-    if len(ranked) > LANGS:
-        ranked = ranked[:LANGS - 1] + [("other", sum(n for _, n in ranked[LANGS - 1:]))]
-    return ranked
+    return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))
+
+
+def top_rows(ranked, limit):
+    """The first `limit` rows of a ranked list; when it is longer, the tail is summed into a last 'other' row."""
+    if len(ranked) <= limit:
+        return ranked
+    return ranked[:limit - 1] + [("other", sum(n for _, n in ranked[limit - 1:]))]
 
 
 def esc(text):
@@ -152,15 +167,17 @@ def curve_path(points):
     return d
 
 
-def row(x, y, key, value, value_class="v"):
+def row(x, y, key, value, value_class="v", key_class="k"):
     """One 'key ....... value' line, COLS characters wide whatever monospace font the reader has."""
     key, value = str(key), str(value)
     room = COLS - len(value) - 3                 # leave at least one leader dot between two spaces
     if len(key) > room:
         key = key[:room - 1] + "…"
+    if not value:                                # nothing to lead to: the key stands alone
+        return f'<text class="{key_class}" x="{x}" y="{y}">{esc(key)}</text>'
     dots = "." * (COLS - len(key) - len(value) - 2)
     return (f'<text x="{x}" y="{y}" textLength="{COLS * CHAR}" lengthAdjust="spacing" xml:space="preserve">'
-            f'<tspan class="k">{esc(key)}</tspan><tspan class="d"> {dots} </tspan>'
+            f'<tspan class="{key_class}">{esc(key)}</tspan><tspan class="d"> {dots} </tspan>'
             f'<tspan class="{value_class}">{esc(value)}</tspan></text>')
 
 
@@ -199,8 +216,13 @@ def panel(s, t):
     mean = [sum(counts[max(i - 6, 0):i + 1]) / len(counts[max(i - 6, 0):i + 1]) for i in range(len(counts))]
     close = f"L{points[-1][0]:.1f},{BASE}L{points[0][0]:.1f},{BASE}Z"
 
-    lang_rows = per_column = math.ceil(len(s["languages"]) / 2)   # two columns of equal height, left one first
-    height = H + (39 + lang_rows * 21 if lang_rows else 0)
+    # With pins the sheet is a 2 x 2 grid: status | languages, then pinned | latest uploads.
+    # Without pins: status | latest uploads, then the languages over both columns.
+    pinned = s["pinned"]
+    langs = top_rows(s["languages"], LATEST if pinned else LANGS)
+    latest = s["latest"][:max(LATEST, len(pinned))]
+    lower_rows = max(len(pinned), len(latest)) if pinned else math.ceil(len(langs) / 2)
+    height = H + (39 + lower_rows * 21 if lower_rows else 0)
     out = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {height}" width="{W}" height="{height}" role="img">',
         f"<style>text{{font-family:{MONO};font-size:{SIZE}px;fill:{t['muted']}}}"
@@ -233,27 +255,34 @@ def panel(s, t):
             out.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{1.6 if tier == 0 else 1.9}" fill="{fill}"/>')
 
     y0 = 252
-    out.append(f'<text class="h" x="{LEFT}" y="{y0}">status</text>')
-    out.append(f'<text class="h" x="{RIGHT}" y="{y0}">latest uploads</text>')
-    status = (
-        ("public repos", f"{s['repos']:,}", "v"),
-        ("new, 30 days", f"{s['new30']:,}", "v"),
-        ("pushed, 2 days", f"{s['fresh']:,}", "a"),
-        ("contributions, 1 yr", f"{s['contributions']:,}", "v"),
-        ("active days, 1 yr", f"{s['active']:,}", "v"),
-    )
-    for i, (key, value, cls) in enumerate(status):
-        out.append(row(LEFT, y0 + 24 + i * 21, key, value, cls))
-    for i, (name, day) in enumerate(s["latest"]):
-        out.append(row(RIGHT, y0 + 24 + i * 21, name, date_text(day)))
+    y1 = y0 + 24 + 4 * 21 + 36
+    counted = sum(count for _, count in langs)
 
-    if lang_rows:
-        y1 = y0 + 24 + 4 * 21 + 36
-        out.append(f'<text class="h" x="{LEFT}" y="{y1}">languages, by repo</text>')
-        counted = sum(count for _, count in s["languages"])
-        for i, (name, count) in enumerate(s["languages"]):
-            x = LEFT if i < per_column else RIGHT
-            out.append(share_row(x, y1 + 24 + (i % per_column) * 21, name, count, count / counted, t))
+    def block(x, y, title, lines):
+        if lines:
+            out.append(f'<text class="h" x="{x}" y="{y}">{title}</text>')
+            out.extend(draw(x, y + 24 + i * 21) for i, draw in enumerate(lines))
+
+    status = (
+        ("public repos", s["repos"]),
+        ("new, 30 days", s["new30"]),
+        ("pushed, 2 days", s["fresh"]),
+        ("contributions, 1 yr", s["contributions"]),
+        ("active days, 1 yr", s["active"]),
+    )
+    uploads = [lambda x, y, n=name, d=day: row(x, y, n, date_text(d)) for name, day in latest]
+    shares = [lambda x, y, n=name, c=count: share_row(x, y, n, c, c / counted, t) for name, count in langs]
+    block(LEFT, y0, "status", [lambda x, y, k=key, v=value: row(x, y, k, f"{v:,}") for key, value in status])
+    if pinned:
+        block(RIGHT, y0, "languages, by repo", shares)
+        # Pinned names carry the accent; so do their dots in the chart above.
+        block(LEFT, y1, "pinned", [lambda x, y, n=name, g=lang: row(x, y, n, g, "k", "a") for name, lang in pinned])
+        block(RIGHT, y1, "latest uploads", uploads)
+    else:
+        block(RIGHT, y0, "latest uploads", uploads)
+        half = math.ceil(len(shares) / 2)        # two columns of equal height, left one first
+        block(LEFT, y1, "languages, by repo", shares[:half])
+        out.extend(draw(RIGHT, y1 + 24 + i * 21) for i, draw in enumerate(shares[half:]))
 
     foot = " · ".join(x for x in (s["location"], f"as of {date_text(s['asof'])}, {s['asof'].year}") if x)
     out.append(f'<text class="m" x="{W - 2}" y="20" text-anchor="end">{esc(foot)}</text>')
@@ -265,10 +294,13 @@ def panel_block(s):
     alt = (
         f"{s['login']}: {s['repos']} public repos, {s['new30']} new in the last 30 days, {s['fresh']} pushed in the "
         f"last two days, {s['contributions']:,} contributions and {s['active']} active days in the past year. "
-        f"Latest uploads: {', '.join(f'{name} ({date_text(day)})' for name, day in s['latest'])}. "
-        + (f"Repos by primary language: {', '.join(f'{name} {count}' for name, count in s['languages'])}. "
+        + (f"Pinned: {', '.join(name + (f' ({lang})' if lang else '') for name, lang in s['pinned'])}. "
+           if s["pinned"] else "")
+        + f"Latest uploads: {', '.join(f'{name} ({date_text(day)})' for name, day in s['latest'][:LATEST])}. "
+        + (f"Repos by primary language: {', '.join(f'{name} {count}' for name, count in top_rows(s['languages'], LANGS))}. "
            if s["languages"] else "") +
-        "The chart shows contributions per day over the past year, with one dot per repo in the week it was created."
+        "The chart shows contributions per day over the past year, with one dot per repo in the week it was created"
+        + (", pinned repos in the accent colour." if s["pinned"] else ".")
     )
     image = ('<picture><source media="(prefers-color-scheme: dark)" srcset="assets/panel-dark.svg">'
              f'<img src="assets/panel-light.svg" width="100%" alt="{esc(alt)}"></picture>')
@@ -300,7 +332,7 @@ def main():
         path.write_text(text, encoding="utf-8", newline="\n")
     print(f"{s['repos']} repos, {s['new30']} new in 30 days, {s['fresh']} pushed in two days, "
           f"{s['contributions']} contributions, {s['active']} active days, {len(s['days'])} days, {len(s['dots'])} dots, "
-          f"languages {s['languages']}")
+          f"languages {top_rows(s['languages'], LANGS)}, pinned {[name for name, _ in s['pinned']]}")
 
 
 if __name__ == "__main__":
